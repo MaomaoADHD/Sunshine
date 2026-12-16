@@ -157,6 +157,32 @@ namespace {
     lvh::Runtime *runtime_ = nullptr;  ///< Fake runtime installed in the global input backend.
     config::input_t original_input_;  ///< Input configuration restored after each test.
   };
+  /**
+   * @brief Send one controller state through an input session and read the virtual gamepad.
+   *
+   * @param chord_input Input session that receives the packet.
+   * @param adapter Virtual gamepad adapter that observes the forwarded state.
+   * @param buttons Client button flags.
+   * @param left_trigger Client left trigger value.
+   * @param right_trigger Client right trigger value.
+   * @return State seen by the virtual gamepad after the packet is processed.
+   */
+  auto send_guide_buttons(std::shared_ptr<input::input_t> &chord_input, lvh::GamepadStateAdapter *adapter, std::uint32_t buttons, std::uint8_t left_trigger = 0, std::uint8_t right_trigger = 0) {
+    NV_MULTI_CONTROLLER_PACKET packet {};
+    packet.header.size = util::endian::big<std::uint32_t>(sizeof(packet) - sizeof(packet.header.size));
+    packet.header.magic = util::endian::little(MULTI_CONTROLLER_MAGIC_GEN5);
+    packet.controllerNumber = 0;
+    packet.activeGamepadMask = 1;
+    packet.buttonFlags = static_cast<std::uint16_t>(buttons);
+    packet.buttonFlags2 = static_cast<std::uint16_t>(buttons >> 16);
+    packet.leftTrigger = left_trigger;
+    packet.rightTrigger = right_trigger;
+    std::vector<std::uint8_t> bytes(sizeof(packet));
+    std::memcpy(bytes.data(), &packet, sizeof(packet));
+    input::passthrough(chord_input, std::move(bytes));
+    input::testing::process_queued_messages(chord_input);
+    return adapter->state();
+  }
 }  // namespace
 
 TEST(InputPacketValidationTest, RejectsEveryBufferShorterThanTheHeader) {
@@ -487,36 +513,19 @@ TEST_F(InputGamepadSessionTest, ConvertsConfiguredGuideComboOnlyWhileAllButtonsA
   auto *adapter = platf::virtualhid::gamepad_adapter_for_testing(context(), id);
   ASSERT_NE(adapter, nullptr);
 
-  const auto send_buttons = [&session = stream_input, adapter](std::uint32_t buttons, std::uint8_t left_trigger = 0, std::uint8_t right_trigger = 0) {
-    NV_MULTI_CONTROLLER_PACKET packet {};
-    packet.header.size = util::endian::big<std::uint32_t>(sizeof(packet) - sizeof(packet.header.size));
-    packet.header.magic = util::endian::little(MULTI_CONTROLLER_MAGIC_GEN5);
-    packet.controllerNumber = 0;
-    packet.activeGamepadMask = 1;
-    packet.buttonFlags = static_cast<std::uint16_t>(buttons);
-    packet.buttonFlags2 = static_cast<std::uint16_t>(buttons >> 16);
-    packet.leftTrigger = left_trigger;
-    packet.rightTrigger = right_trigger;
-    std::vector<std::uint8_t> bytes(sizeof(packet));
-    std::memcpy(bytes.data(), &packet, sizeof(packet));
-    input::passthrough(session, std::move(bytes));
-    input::testing::process_queued_messages(session);
-    return adapter->state();
-  };
-
   using enum lvh::GamepadButton;
   constexpr auto chord = platf::X | platf::Y | platf::LEFT_BUTTON | platf::RIGHT_BUTTON;
-  const auto disabled = send_buttons(chord);
+  const auto disabled = send_guide_buttons(stream_input, adapter, chord);
   EXPECT_FALSE(disabled.buttons.test(guide));
   EXPECT_TRUE(disabled.buttons.test(x));
 
   config::input.guide_button_combo = chord;
-  const auto partial = send_buttons(chord & ~platf::Y);
+  const auto partial = send_guide_buttons(stream_input, adapter, chord & ~platf::Y);
   EXPECT_FALSE(partial.buttons.test(guide));
   EXPECT_TRUE(partial.buttons.test(x));
   EXPECT_TRUE(partial.buttons.test(left_shoulder));
 
-  const auto pressed = send_buttons(chord | platf::A | platf::DPAD_UP);
+  const auto pressed = send_guide_buttons(stream_input, adapter, chord | platf::A | platf::DPAD_UP);
   EXPECT_TRUE(pressed.buttons.test(guide));
   EXPECT_TRUE(pressed.buttons.test(a));
   EXPECT_TRUE(pressed.buttons.test(dpad_up));
@@ -524,33 +533,33 @@ TEST_F(InputGamepadSessionTest, ConvertsConfiguredGuideComboOnlyWhileAllButtonsA
     EXPECT_FALSE(pressed.buttons.test(button));
   }
 
-  const auto held = send_buttons(chord | platf::A);
+  const auto held = send_guide_buttons(stream_input, adapter, chord | platf::A);
   EXPECT_TRUE(held.buttons.test(guide));
-  const auto partly_released = send_buttons(platf::X | platf::LEFT_BUTTON | platf::A);
+  const auto partly_released = send_guide_buttons(stream_input, adapter, platf::X | platf::LEFT_BUTTON | platf::A);
   EXPECT_FALSE(partly_released.buttons.test(guide));
   EXPECT_TRUE(partly_released.buttons.test(x));
   EXPECT_TRUE(partly_released.buttons.test(left_shoulder));
 
-  const auto released = send_buttons(platf::A | platf::DPAD_DOWN);
+  const auto released = send_guide_buttons(stream_input, adapter, platf::A | platf::DPAD_DOWN);
   EXPECT_FALSE(released.buttons.test(guide));
   EXPECT_TRUE(released.buttons.test(a));
   EXPECT_TRUE(released.buttons.test(dpad_down));
-  const auto separate_button = send_buttons(platf::X);
+  const auto separate_button = send_guide_buttons(stream_input, adapter, platf::X);
   EXPECT_TRUE(separate_button.buttons.test(x));
   EXPECT_FALSE(separate_button.buttons.test(guide));
 
-  EXPECT_TRUE(send_buttons(chord).buttons.test(guide));
-  EXPECT_FALSE(send_buttons(0).buttons.test(guide));
+  EXPECT_TRUE(send_guide_buttons(stream_input, adapter, chord).buttons.test(guide));
+  EXPECT_FALSE(send_guide_buttons(stream_input, adapter, 0).buttons.test(guide));
 
   config::input.guide_button_combo = platf::A | config::GUIDE_COMBO_L2 | config::GUIDE_COMBO_R2;
-  EXPECT_FALSE(send_buttons(platf::A, 127, 255).buttons.test(guide));
-  EXPECT_FALSE(send_buttons(platf::A, 255, 127).buttons.test(guide));
-  const auto trigger_chord = send_buttons(platf::A, 128, 255);
+  EXPECT_FALSE(send_guide_buttons(stream_input, adapter, platf::A, 127, 255).buttons.test(guide));
+  EXPECT_FALSE(send_guide_buttons(stream_input, adapter, platf::A, 255, 127).buttons.test(guide));
+  const auto trigger_chord = send_guide_buttons(stream_input, adapter, platf::A, 128, 255);
   EXPECT_TRUE(trigger_chord.buttons.test(guide));
   EXPECT_FALSE(trigger_chord.buttons.test(a));
   EXPECT_FLOAT_EQ(trigger_chord.left_trigger, 0.0F);
   EXPECT_FLOAT_EQ(trigger_chord.right_trigger, 0.0F);
-  const auto trigger_released = send_buttons(platf::A, 127, 255);
+  const auto trigger_released = send_guide_buttons(stream_input, adapter, platf::A, 127, 255);
   EXPECT_FALSE(trigger_released.buttons.test(guide));
   EXPECT_TRUE(trigger_released.buttons.test(a));
   EXPECT_GT(trigger_released.left_trigger, 0.0F);
